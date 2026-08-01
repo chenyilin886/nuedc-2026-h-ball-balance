@@ -1,0 +1,165 @@
+可以，我们把它当成一个**单自由度 Ball-on-Beam 系统**来讨论：一个 GM2006 只负责改变摆杆角度，一个 HI12 只负责测摆杆姿态和轴向加速度。
+
+**先说结论**
+- 如果你真的只有 `GM2006 + HI12`，没有把小球位置送进主控，那么它**不能可靠完成赛题的 ±1cm 小球位置闭环**。
+- 它能做的是：让摆杆角度稳定、让摆杆轴向等效加速度尽量接近 0、减少小车加减速时球滚动。
+- 但它不知道球现在在哪里，所以不能判断“球已经偏到 +2cm 还是 -3cm”。这不是调参问题，是观测量缺失问题。
+- 因此完整赛题方案里，摄像头至少要把 `ball_pos_mm` 传给主控；否则任务 3、4、5、6 都只能靠开环运气。
+
+**最小闭环结构**
+```text
+HI12:
+  theta        摆杆实际角度
+  gyro_theta   摆杆角速度
+  acc_axis     沿摆杆方向加速度
+
+GM2006:
+  current_cmd  电流指令
+  motor_rpm    电机反馈速度
+  motor_angle  电机编码器角度，可辅助但不建议当摆杆角度
+
+控制目标:
+  theta_cmd -> 通过 GM2006 让摆杆达到目标角度
+```
+
+如果没有小球位置，控制器只能这样：
+
+```text
+目标：让摆杆“等效水平”
+theta_cmd = -Ka * atan(a_car_est)
+
+a_car_est ≈ acc_axis - sin(theta)
+```
+
+这能抵消车体加速度扰动，但不能纠正球的位置误差。也就是说，球一旦偏了，系统不知道偏了。
+
+**我建议的真正可比赛结构**
+摄像头不一定复杂，但必须给主控一个位置量：
+
+```text
+ball_pos_mm     小球相对中心 O 的位置
+valid           是否识别成功
+timestamp_ms    时间戳，最好有
+```
+
+然后控制律变成：
+
+```text
+e = target_pos_mm - ball_pos_mm
+v = (ball_pos_mm - last_ball_pos_mm) / dt
+
+theta_pos = Kp_s * e - Kd_s * v
+
+a_axis_g = acc_axis - acc_zero
+a_car_g  = a_axis_g - sin(theta_meas)
+
+theta_ff = -Ka * atan(a_car_g)
+
+theta_cmd = clamp(theta_pos + theta_ff, -8deg, +8deg)
+```
+
+这里分工非常清楚：
+
+```text
+小球位置反馈 theta_pos：负责把球拉回目标点
+HI12 加速度前馈 theta_ff：负责提前抵消小车加减速扰动
+HI12 角度 theta_meas：负责让 GM2006 精确控制摆杆角度
+```
+
+**GM2006 控制方式**
+GM2006 不要直接“给角度”，它底层接收的是 CAN 电流。建议做两级环：
+
+```text
+外环：摆杆角度环
+  input: theta_cmd, theta_meas, gyro_theta
+  output: motor_rpm_cmd
+
+内环：电机速度环
+  input: motor_rpm_cmd, Motor2006.getVelocityRpm(1)
+  output: current_cmd
+```
+
+初版可以这样：
+
+```text
+angle_error = theta_cmd - theta_meas
+
+motor_rpm_cmd =
+    Kp_theta * angle_error
+  - Kd_theta * gyro_theta
+
+current_cmd =
+    PID_speed(motor_rpm_cmd, motor_rpm_feedback)
+```
+
+建议初始限幅保守一点：
+
+```text
+theta_cmd:       ±6deg 起步，后面最多 ±10deg
+motor_rpm_cmd:   ±100 ~ ±300 rpm
+current_cmd:     ±3000 起步，不要一上来 16384
+控制周期:        2ms 或 5ms
+```
+
+**HI12 安装建议**
+- HI12 必须刚性固定在摆杆上，不要固定在车体上。
+- 尽量靠近摆杆转轴或中部，减少摆杆快速转动时 IMU 轴向加速度里混入额外振动。
+- 先别死认 `pitch/roll`，用实测定轴：
+  - 手动抬高摆杆右端，看哪个角度明显变化。
+  - 沿摆杆方向轻推，看哪个 `acc[]` 变化最大。
+  - 记录三个符号：`theta_sign`、`gyro_sign`、`acc_sign`。
+- 水平放置时记录：
+```text
+theta_zero = 当前角度
+acc_zero   = 当前 acc_axis
+```
+
+实际控制里用：
+
+```text
+theta = theta_sign * (raw_angle - theta_zero)
+gyro  = gyro_sign  * raw_gyro
+acc   = acc_sign   * (raw_acc_axis - acc_zero)
+```
+
+**没有小球位置时能做什么**
+如果你坚持只有 GM2006 + HI12，不给主控小球位置，那么我建议目标不要定成“精确控球”，而是定成：
+
+```text
+让摆杆自动抵消车体扰动，尽量让球不明显乱滚
+```
+
+可以做两个模式：
+
+```text
+模式 1：角度水平保持
+  theta_cmd = 0
+
+模式 2：加速度扰动抵消
+  a_car_g = acc_axis - sin(theta)
+  theta_cmd = -Ka * atan(a_car_g)
+```
+
+第二个比第一个更适合车载运行，因为小车加速、刹车、过弯都会让球滚，HI12 的轴向加速度能提前感知扰动。
+
+但它仍然有硬伤：
+
+```text
+球慢慢偏离中心，系统不知道
+球在 +5cm / -5cm，系统不知道
+球是否已经到达目标位置，系统不知道
+```
+
+所以它可以做演示，不能保证赛题高分。
+
+**调试顺序**
+1. **只调摆杆角度环**：不放球，命令 `0deg, +3deg, -3deg, +5deg`，看摆杆是否快、稳、不抖。
+2. **确认 HI12 符号**：摆杆右端抬高时，`theta` 正负、`acc_axis` 正负、球滚动方向三者要统一。
+3. **放球做小角度实验**：给 `+2deg`，看球是否按预期方向滚；给反向角度，看能不能刹住。
+4. **如果无视觉**：只能调固定时间开环动作，例如倾斜 300ms、反向刹车 200ms、回水平，靠经验让球接近目标。
+5. **如果有视觉位置**：直接上 `位置 PD + 加速度前馈`，这是正路。
+
+**工程落点**
+你现在工程里 GM2006 已经是 ID1，HI12 也已经有接收解析。后面主要改的是 [ControlTask.cpp](</C:/Users/chen'yi'lin/Desktop/GM2006/User/Task/ControlTask.cpp:199>)：把原来的拨盘/发射逻辑换成“摆杆角度环 + 小球位置外环”。如果只保留一个 2006，`MotorTask` 里也可以简化成只发 ID1 的 `0x200` 电流帧。
+
+我建议我们下一步先定一个最小目标：**不用小车、不用视觉，先让 GM2006 把摆杆角度稳定控制在 `0 / ±3 / ±5deg`**。这个调通以后，再讨论小球位置闭环；否则上来直接控球，会把机械间隙、IMU 符号、电机 PID、小球动力学全混在一起，很难判断问题在哪。

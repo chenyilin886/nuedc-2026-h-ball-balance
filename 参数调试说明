@@ -1,0 +1,2 @@
+ball_param.theta_limit_deg = 1.0f 限幅
+目标后过冲明显再加 kd
